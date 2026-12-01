@@ -1,6 +1,7 @@
 import { Component, ElementRef, OnInit, inject, input, output, signal, viewChild } from '@angular/core';
 import { ProposalsService } from '../../../../core/services/proposals';
 import { ProposalAiService, AiChatTurn } from '../../../../core/services/proposal-ai';
+import { AuthService } from '../../../../core/services/auth';
 import {
   Proposal,
   ProposalContent,
@@ -60,6 +61,9 @@ interface ChatMessage {
    *  detecta localmente (nunca se le pregunta a OpenAI si un día existe,
    *  Angular ya tiene esa verdad) y corta antes de llamar a la IA. */
   dayNotFound?: number;
+  /** Aviso de un fallo del servicio: se muestra, pero nunca viaja a OpenAI
+   *  como historial y se retira al reintentar. */
+  isError?: boolean;
 }
 
 /** HTML -> texto plano, para mandar intro/terms (TipTap) a OpenAI. Esta fase
@@ -131,6 +135,7 @@ function plainTextToHtml(text: string): string {
 export class AiPolishStep implements OnInit {
   private readonly proposalsService = inject(ProposalsService);
   private readonly proposalAi = inject(ProposalAiService);
+  private readonly auth = inject(AuthService);
   private readonly scrollAnchor = viewChild<ElementRef<HTMLElement>>('scrollAnchor');
 
   readonly proposalId = input.required<string>();
@@ -373,7 +378,10 @@ export class AiPolishStep implements OnInit {
       return;
     }
 
-    this.messages.update((items) => [...items, { role: 'user', content: text }]);
+    // El aviso de un fallo anterior ya cumplió su función: se retira al
+    // reintentar para que no se acumulen avisos en la conversación.
+    const userMessage: ChatMessage = { role: 'user', content: text };
+    this.messages.update((items) => [...items.filter((m) => !m.isError), userMessage]);
     this.draftMessage.set('');
     this.applyError.set(null);
     this.scrollToBottom();
@@ -395,7 +403,7 @@ export class AiPolishStep implements OnInit {
     this.sending.set(true);
 
     const history: AiChatTurn[] = this.messages()
-      .slice(0, -1)
+      .filter((m) => m !== userMessage && !m.isError)
       .map((m) => ({ role: m.role, content: this.toHistoryContent(m) }));
 
     try {
@@ -407,7 +415,7 @@ export class AiPolishStep implements OnInit {
       });
 
       if (!response.success || !response.result) {
-        this.messages.update((items) => [...items, { role: 'assistant', content: this.describeError(response.error) }]);
+        this.failTurn(userMessage, this.describeError(response.error));
         return;
       }
 
@@ -441,13 +449,25 @@ export class AiPolishStep implements OnInit {
       ]);
     } catch (error) {
       console.error('No se pudo conectar con The Edit Assistant.', error);
-      this.messages.update((items) => [
-        ...items,
-        { role: 'assistant', content: 'No se pudo conectar con el servicio de AI. Inténtalo nuevamente.' }
-      ]);
+      this.failTurn(userMessage, 'No se pudo conectar con el servicio de AI. Inténtalo nuevamente.');
     } finally {
       this.sending.set(false);
       this.scrollToBottom();
+    }
+  }
+
+  /** Un turno fallido no queda en la conversación: el mensaje vuelve al
+   *  borrador para reintentarlo a mano (no hay reintento automático) y solo
+   *  se muestra el aviso, que nunca se envía a OpenAI. Así, al reenviar, el
+   *  mensaje no aparece dos veces ni en pantalla ni en el historial. */
+  private failTurn(userMessage: ChatMessage, notice: string): void {
+    this.messages.update((items) => [
+      ...items.filter((m) => m !== userMessage),
+      { role: 'assistant', content: notice, isError: true }
+    ]);
+    // Si mientras esperaba ya escribió otra cosa, no se le pisa.
+    if (!this.draftMessage().trim()) {
+      this.draftMessage.set(userMessage.content);
     }
   }
 
@@ -471,6 +491,10 @@ export class AiPolishStep implements OnInit {
   }
 
   private describeError(code?: string): string {
+    // El servidor ya filtra por rol (las asesoras reciben 'ai_unavailable');
+    // esto es una segunda barrera por si llegara un código de configuración.
+    const unavailableForAdvisor = 'El asistente de IA no está disponible en este momento. Por favor, contacta a la administradora.';
+    const isAdmin = this.auth.isAdmin();
     switch (code) {
       case 'unauthorized':
         return 'Tu sesión expiró. Vuelve a iniciar sesión.';
@@ -480,12 +504,36 @@ export class AiPolishStep implements OnInit {
         return 'Escribe un mensaje antes de enviar.';
       case 'text_too_long':
         return 'El mensaje o la conversación son demasiado largos. Intenta con algo más breve.';
+      case 'ai_quota_exceeded':
+        // Crédito agotado (insufficient_quota): esperar no lo resuelve.
+        return isAdmin
+          ? 'El servicio de IA no tiene créditos disponibles. Revisa el saldo de la cuenta de OpenAI.'
+          : unavailableForAdvisor;
+      case 'ai_billing_limit_reached':
+        // billing_hard_limit_reached: tope de gasto configurado, no falta de saldo.
+        return isAdmin
+          ? 'La cuenta de OpenAI alcanzó el límite de gasto configurado. Revisa los límites de uso en la facturación de OpenAI.'
+          : unavailableForAdvisor;
+      case 'ai_billing_inactive':
+        // billing_not_active: la facturación de la cuenta no está activa.
+        return isAdmin
+          ? 'La facturación de la cuenta de OpenAI no está activa. Revisa el método de pago y el estado de la cuenta.'
+          : unavailableForAdvisor;
+      case 'ai_provider_auth_error':
+        // OpenAI rechazó la clave (401) o el secret no está configurado.
+        return isAdmin
+          ? 'La clave de OpenAI no está configurada o no es válida. Revisa OPENAI_API_KEY en Supabase.'
+          : unavailableForAdvisor;
       case 'rate_limited':
-        return 'Demasiadas solicitudes seguidas. Espera un momento e intenta de nuevo.';
+        // Límite temporal (rate_limit_exceeded): se resuelve esperando.
+        return isAdmin
+          ? 'Se alcanzó el límite temporal de solicitudes. Espera un momento antes de volver a intentarlo.'
+          : unavailableForAdvisor;
+      case 'ai_unavailable':
+        return unavailableForAdvisor;
       case 'ai_timeout':
         return 'La IA tardó demasiado en responder. Intenta de nuevo.';
       case 'ai_provider_unavailable':
-      case 'ai_provider_auth_error':
         return 'El servicio de AI no está disponible en este momento.';
       case 'malformed_ai_response':
         return 'La IA devolvió una respuesta inesperada. Intenta de nuevo.';

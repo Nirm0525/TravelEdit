@@ -14,6 +14,13 @@
 // role en ningún momento.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import OpenAI from 'npm:openai@4';
+import {
+  classifyOpenAiError,
+  describeOpenAiError,
+  HTTP_STATUS_FOR,
+  type OpenAiFailureCode,
+  publicFailureCode
+} from './openai-error.ts';
 
 // Modelo económico para tareas editoriales (reescritura de tono, no
 // razonamiento complejo) — no el modelo más caro del catálogo. Centralizado
@@ -23,6 +30,53 @@ const OPENAI_MODEL = 'gpt-4o-mini';
 
 const AI_TIMEOUT_MS = 25_000;
 const MAX_TEXT_LENGTH = 8000;
+
+// Sin reintentos automáticos: el SDK v4 reintenta 2 veces por defecto los
+// 429/5xx, lo que triplica las llamadas justo cuando OpenAI está limitando y
+// oculta en los logs cuántas solicitudes llegaron realmente al proveedor.
+function createOpenAiClient(): OpenAI {
+  return new OpenAI({ apiKey: Deno.env.get('OPENAI_API_KEY'), maxRetries: 0 });
+}
+
+function isOpenAiKeyConfigured(): boolean {
+  return (Deno.env.get('OPENAI_API_KEY') ?? '').trim().length > 0;
+}
+
+type JsonResponder = (body: unknown, status: number) => Response;
+/** Confirma, con la sesión del que llama, si su rol real es admin. */
+type AdminCheck = () => Promise<boolean>;
+
+// Responde a Angular con un código estable adaptado al rol: la
+// administradora recibe el motivo (crédito, clave, límite) y el resto del
+// staff solo 'ai_unavailable'. El rol se consulta únicamente cuando hay un
+// fallo, para no sumar latencia a las respuestas exitosas.
+async function failureResponse(code: OpenAiFailureCode, json: JsonResponder, isCallerAdmin: AdminCheck): Promise<Response> {
+  const publicCode = publicFailureCode(code, await isCallerAdmin());
+  return json({ success: false, error: publicCode }, HTTP_STATUS_FOR[publicCode]);
+}
+
+// Loguea el fallo de OpenAI con lo necesario para saber la causa exacta
+// (status, error.code, error.type, mensaje saneado, request ID, cabeceras de
+// rate limit). Nunca se loguea OPENAI_API_KEY, el header Authorization ni
+// texto de la propuesta, y nunca se devuelve al cliente el mensaje crudo ni
+// el stack — ver openai-error.ts.
+function openAiFailureResponse(
+  label: string,
+  error: unknown,
+  json: JsonResponder,
+  isCallerAdmin: AdminCheck
+): Promise<Response> {
+  const code = classifyOpenAiError(error);
+  console.error(`${label}: error llamando a OpenAI ${JSON.stringify({ ...describeOpenAiError(error), result: code })}`);
+  return failureResponse(code, json, isCallerAdmin);
+}
+
+// Sin secret configurado no se llama a OpenAI: se reporta igual que una
+// clave rechazada (la administradora ve que debe revisar OPENAI_API_KEY).
+function missingKeyResponse(label: string, json: JsonResponder, isCallerAdmin: AdminCheck): Promise<Response> {
+  console.error(`${label}: OPENAI_API_KEY no está configurada en los secrets de la función`);
+  return failureResponse('ai_provider_auth_error', json, isCallerAdmin);
+}
 
 type AiOperation = 'improve' | 'luxury_rewrite' | 'concise' | 'expand' | 'title_options';
 const OPERATIONS: AiOperation[] = ['improve', 'luxury_rewrite', 'concise', 'expand', 'title_options'];
@@ -366,7 +420,7 @@ function normalizeChatResult(value: unknown, validKeys: string[]): ChatAiResult 
 // (mensaje libre + lista de campos + historial). Ambos comparten
 // autenticación/CORS/timeout, ya resueltos antes de llegar acá.
 // ------------------------------------------------------------------
-async function handleChatMode(body: ChatRequestBody, json: (body: unknown, status: number) => Response): Promise<Response> {
+async function handleChatMode(body: ChatRequestBody, json: JsonResponder, isCallerAdmin: AdminCheck): Promise<Response> {
   const message = typeof body.message === 'string' ? body.message.trim() : '';
   if (!message) {
     return json({ success: false, error: 'empty_text' }, 400);
@@ -400,7 +454,10 @@ async function handleChatMode(body: ChatRequestBody, json: (body: unknown, statu
 
   const context = { destination: typeof body.context?.destination === 'string' ? body.context.destination : undefined };
 
-  const openai = new OpenAI({ apiKey: Deno.env.get('OPENAI_API_KEY') });
+  if (!isOpenAiKeyConfigured()) {
+    return missingKeyResponse('proposal-ai-polish (chat)', json, isCallerAdmin);
+  }
+  const openai = createOpenAiClient();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
 
@@ -459,23 +516,7 @@ async function handleChatMode(body: ChatRequestBody, json: (body: unknown, statu
       return json({ success: false, error: 'ai_timeout' }, 504);
     }
 
-    const status = (error as { status?: number } | null)?.status;
-    console.error('proposal-ai-polish (chat): error llamando a OpenAI', { status, name: (error as Error)?.name });
-
-    if (status === 401 || status === 403) {
-      return json({ success: false, error: 'ai_provider_auth_error' }, 502);
-    }
-    if (status === 429) {
-      return json({ success: false, error: 'rate_limited' }, 429);
-    }
-    if (status && status >= 500) {
-      return json({ success: false, error: 'ai_provider_unavailable' }, 502);
-    }
-    if (error instanceof TypeError) {
-      return json({ success: false, error: 'network_failure' }, 502);
-    }
-
-    return json({ success: false, error: 'unexpected_error' }, 500);
+    return openAiFailureResponse('proposal-ai-polish (chat)', error, json, isCallerAdmin);
   }
 }
 
@@ -523,10 +564,18 @@ Deno.serve(async (req) => {
     return json({ success: false, error: 'forbidden' }, 403);
   }
 
+  // Rol administrativo real: profiles.role vía app_user_role() (0001_auth.sql),
+  // con la sesión del que llama. Ante cualquier error se responde como a una
+  // no administradora, así el detalle de configuración nunca se filtra.
+  const isCallerAdmin: AdminCheck = async () => {
+    const { data, error } = await callerClient.rpc('app_user_role');
+    return !error && data === 'admin';
+  };
+
   const body = (await req.json().catch(() => null)) as RequestBody | ChatRequestBody | null;
 
   if (isChatBody(body)) {
-    return handleChatMode(body, json);
+    return handleChatMode(body, json, isCallerAdmin);
   }
   const legacyBody = body as RequestBody | null;
 
@@ -548,7 +597,10 @@ Deno.serve(async (req) => {
     section: typeof legacyBody?.context?.section === 'string' ? legacyBody.context.section : undefined
   };
 
-  const openai = new OpenAI({ apiKey: Deno.env.get('OPENAI_API_KEY') });
+  if (!isOpenAiKeyConfigured()) {
+    return missingKeyResponse('proposal-ai-polish', json, isCallerAdmin);
+  }
+  const openai = createOpenAiClient();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
 
@@ -596,27 +648,6 @@ Deno.serve(async (req) => {
       return json({ success: false, error: 'ai_timeout' }, 504);
     }
 
-    // Nunca se devuelve el stack trace ni el mensaje crudo del SDK al
-    // cliente (podría filtrar detalles internos) — solo un código estable.
-    // Server-side sí se loguea lo mínimo (nombre/status del error), nunca
-    // OPENAI_API_KEY, el header Authorization ni el texto de la propuesta.
-    const status = (error as { status?: number } | null)?.status;
-    console.error('proposal-ai-polish: error llamando a OpenAI', { status, name: (error as Error)?.name });
-
-    if (status === 401 || status === 403) {
-      return json({ success: false, error: 'ai_provider_auth_error' }, 502);
-    }
-    if (status === 429) {
-      return json({ success: false, error: 'rate_limited' }, 429);
-    }
-    if (status && status >= 500) {
-      return json({ success: false, error: 'ai_provider_unavailable' }, 502);
-    }
-    if (error instanceof TypeError) {
-      // fetch-level failure (DNS, red caída, etc.)
-      return json({ success: false, error: 'network_failure' }, 502);
-    }
-
-    return json({ success: false, error: 'unexpected_error' }, 500);
+    return openAiFailureResponse('proposal-ai-polish', error, json, isCallerAdmin);
   }
 });
